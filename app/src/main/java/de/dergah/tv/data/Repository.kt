@@ -119,6 +119,13 @@ class Repository(val profile: Profile, private val store: Store) {
     // ---------------- Laden ----------------
     suspend fun load(progress: (String) -> Unit) {
         if (isXtream) loadXtream(progress) else loadM3u(progress)
+        // Doppelte IDs entfernen (manche Anbieter liefern Einträge mehrfach)
+        liveCats = liveCats.distinctBy { it.id }
+        movieCats = movieCats.distinctBy { it.id }
+        seriesCats = seriesCats.distinctBy { it.id }
+        channels = channels.filter { it.id.isNotBlank() }.distinctBy { it.id }
+        movies = movies.filter { it.id.isNotBlank() }.distinctBy { it.id }
+        series = series.filter { it.id.isNotBlank() }.distinctBy { it.id }
         val cm = HashMap<String, Category>()
         (liveCats + movieCats + seriesCats).forEach { cm["${it.kind}|${it.id}"] = it }
         catMap = cm
@@ -494,7 +501,9 @@ class Repository(val profile: Profile, private val store: Store) {
                 }
             }
         }
-        eps.values.forEach { list -> list.sortBy { it.num } }
+        eps.keys.toList().forEach { k ->
+            eps[k] = eps[k].orEmpty().filter { it.id.isNotBlank() }.distinctBy { it.id }.sortedBy { it.num }.toMutableList()
+        }
         val backdrop = i.optJSONArray("backdrop_path")?.optString(0)?.takeIf { it.isNotBlank() } ?: i.s("backdrop_path")
         return SeriesInfo(
             plot = i.s("plot"),

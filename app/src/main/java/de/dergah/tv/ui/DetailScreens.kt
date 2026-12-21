@@ -343,10 +343,10 @@ fun CatchupScreen(state: AppState, channel: Channel) {
                 val firstFr = remember { FocusRequester() }
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
                     groups.forEachIndexed { gi, (day, entries) ->
-                        item(key = "h_$day") {
+                        item {
                             Text(day, color = Pal.Gold, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
                         }
-                        items(entries, key = { "e_${it.start}" }) { e ->
+                        items(entries) { e ->
                             Focusable(
                                 onClick = {
                                     state.push(
