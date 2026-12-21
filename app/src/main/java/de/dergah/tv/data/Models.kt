@@ -132,3 +132,14 @@ data class ResumeEntry(
 ) {
     val fraction: Float get() = if (dur > 0) (pos.toFloat() / dur).coerceIn(0f, 1f) else 0f
 }
+
+data class ChannelList(val id: String, val name: String, val ids: List<String>)
+
+data class Reminder(
+    val pid: String,
+    val channelId: String,
+    val channelName: String,
+    val title: String,
+    val start: Long,
+    val end: Long,
+)

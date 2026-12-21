@@ -21,6 +21,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import java.util.concurrent.atomic.AtomicLong
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,17 +62,70 @@ import de.dergah.tv.ui.Pal
 import de.dergah.tv.ui.RequestInitialFocus
 import java.util.Locale
 
+/** Zählt die empfangenen Bytes (für die Anzeige der Datenrate). */
+class ByteCounter : TransferListener {
+    val total = AtomicLong(0)
+    private var lastBytes = 0L
+    private var lastTime = 0L
+    private var rate = 0.0
+
+    override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+    override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+    override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+        total.addAndGet(bytesTransferred.toLong())
+    }
+    override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+
+    /** Geglättete Datenrate in Bit/s, einmal pro Sekunde aufrufen. */
+    fun sampleBitsPerSecond(): Double {
+        val now = System.currentTimeMillis()
+        val b = total.get()
+        if (lastTime > 0 && now > lastTime) {
+            val cur = (b - lastBytes) * 8_000.0 / (now - lastTime)
+            rate = if (rate <= 0.0) cur else rate * 0.6 + cur * 0.4
+        }
+        lastTime = now
+        lastBytes = b
+        return rate
+    }
+
+    fun reset() {
+        lastTime = 0L
+        rate = 0.0
+    }
+}
+
+fun bitrateLabel(bps: Double): String? = when {
+    bps <= 1000.0 -> null
+    bps >= 1_000_000.0 -> String.format(Locale.US, "%.1f Mbit/s", bps / 1_000_000.0)
+    else -> String.format(Locale.US, "%.0f kbit/s", bps / 1000.0)
+}
+
+fun resizeModeFor(aspect: Int): Int = when (aspect) {
+    1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+    2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+}
+
+fun aspectLabelKey(aspect: Int): String = when (aspect) {
+    1 -> "aspect_fill"
+    2 -> "aspect_zoom"
+    else -> "aspect_fit"
+}
+
 object PlayerFactory {
-    fun create(ctx: Context, live: Boolean): ExoPlayer {
+    fun extractors(): DefaultExtractorsFactory = DefaultExtractorsFactory()
+        .setTsExtractorFlags(
+            DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+        )
+        .setConstantBitrateSeekingEnabled(true)
+
+    fun create(ctx: Context, live: Boolean, counter: ByteCounter? = null): ExoPlayer {
         val http = OkHttpDataSource.Factory(Repository.http).setUserAgent(Repository.UA)
+        if (counter != null) http.setTransferListener(counter)
         val ds = DefaultDataSource.Factory(ctx, http)
-        val extractors = DefaultExtractorsFactory()
-            .setTsExtractorFlags(
-                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-            )
-            .setConstantBitrateSeekingEnabled(true)
-        val msf = DefaultMediaSourceFactory(ds, extractors)
+        val msf = DefaultMediaSourceFactory(ds, extractors())
         val renderers = DefaultRenderersFactory(ctx).setEnableDecoderFallback(true)
         val load = if (live) {
             DefaultLoadControl.Builder().setBufferDurationsMs(8_000, 30_000, 1_000, 2_000).build()
@@ -89,13 +149,13 @@ object PlayerFactory {
 }
 
 @Composable
-fun PlayerSurface(player: ExoPlayer, modifier: Modifier = Modifier) {
+fun PlayerSurface(player: ExoPlayer, modifier: Modifier = Modifier, aspect: Int = 0) {
     AndroidView(
         factory = { c ->
             PlayerView(c).apply {
                 useController = false
                 this.player = player
-                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                resizeMode = resizeModeFor(aspect)
                 setShutterBackgroundColor(android.graphics.Color.BLACK)
                 setKeepContentOnPlayerReset(true)
                 keepScreenOn = true
@@ -104,8 +164,23 @@ fun PlayerSurface(player: ExoPlayer, modifier: Modifier = Modifier) {
                 descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
             }
         },
+        update = { it.resizeMode = resizeModeFor(aspect) },
         modifier = modifier,
     )
+}
+
+/** Kleine, stumme Live-Vorschau eines Senders. */
+@Composable
+fun PreviewPlayer(url: String, modifier: Modifier = Modifier, volume: Float = 0f) {
+    val ctx = LocalContext.current
+    val player = remember(url) { PlayerFactory.create(ctx, live = true) }
+    DisposableEffect(player) {
+        player.volume = volume
+        PlayerFactory.play(player, url)
+        onDispose { player.release() }
+    }
+    LaunchedEffect(volume) { player.volume = volume }
+    PlayerSurface(player, modifier)
 }
 
 /** Misst die echte Bildrate des laufenden Videos. */

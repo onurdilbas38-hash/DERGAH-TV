@@ -105,9 +105,227 @@ class Store(ctx: Context) {
         bump()
     }
 
-    private val favs: MutableSet<String> by lazy { loadSet("favs") }
-    private val locked: MutableSet<String> by lazy { loadSet("locked") }
-    private val unlocked: MutableSet<String> by lazy { loadSet("unlocked") }
+    private var favs: MutableSet<String> = loadSet("favs")
+    private var locked: MutableSet<String> = loadSet("locked")
+    private var unlocked: MutableSet<String> = loadSet("unlocked")
+    private var hiddenCatSet: MutableSet<String> = loadSet("hidden_cats")
+
+    /** Nach einem Import alle Zwischenspeicher neu laden. */
+    fun reloadSets() {
+        favs = loadSet("favs")
+        locked = loadSet("locked")
+        unlocked = loadSet("unlocked")
+        hiddenCatSet = loadSet("hidden_cats")
+        bump()
+    }
+
+    fun touch() = bump()
+
+    // ---------- Weitere Einstellungen ----------
+    var autostartLast: Boolean
+        get() = p.getBoolean("autostart_last", false)
+        set(v) {
+            p.edit().putBoolean("autostart_last", v).apply(); bump()
+        }
+
+    var bootStart: Boolean
+        get() = p.getBoolean("boot_start", false)
+        set(v) {
+            p.edit().putBoolean("boot_start", v).apply(); bump()
+        }
+
+    /** 0 = Original, 1 = Strecken, 2 = Zoom */
+    var aspect: Int
+        get() = p.getInt("aspect", 0)
+        set(v) {
+            p.edit().putInt("aspect", v).apply(); bump()
+        }
+
+    var previewEnabled: Boolean
+        get() = p.getBoolean("preview", true)
+        set(v) {
+            p.edit().putBoolean("preview", v).apply(); bump()
+        }
+
+    var expiryWarnDay: String
+        get() = p.getString("expiry_warn_day", "") ?: ""
+        set(v) {
+            p.edit().putString("expiry_warn_day", v).apply()
+        }
+
+    fun lastChannel(pid: String): String? = p.getString("last_ch_$pid", null)
+    fun setLastChannel(pid: String, id: String) {
+        p.edit().putString("last_ch_$pid", id).apply()
+    }
+
+    // ---------- Ausgeblendete Kategorien ----------
+    fun isHiddenCat(pid: String, c: Category) = "$pid|${c.kind}|${c.id}" in hiddenCatSet
+    fun toggleHiddenCat(pid: String, c: Category) {
+        val k = "$pid|${c.kind}|${c.id}"
+        if (k in hiddenCatSet) hiddenCatSet.remove(k) else hiddenCatSet.add(k)
+        saveSet("hidden_cats", hiddenCatSet)
+    }
+
+    // ---------- Eigene Senderlisten ----------
+    fun lists(pid: String): List<ChannelList> {
+        val arr = try {
+            JSONArray(p.getString("lists_$pid", "[]"))
+        } catch (e: Exception) {
+            JSONArray()
+        }
+        val out = ArrayList<ChannelList>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val ids = o.optJSONArray("ids") ?: JSONArray()
+            out += ChannelList(o.optString("id"), o.optString("name"), (0 until ids.length()).map { ids.optString(it) })
+        }
+        return out
+    }
+
+    private fun saveLists(pid: String, lists: List<ChannelList>) {
+        val arr = JSONArray()
+        lists.forEach { l ->
+            val ids = JSONArray()
+            l.ids.forEach { ids.put(it) }
+            arr.put(JSONObject().put("id", l.id).put("name", l.name).put("ids", ids))
+        }
+        p.edit().putString("lists_$pid", arr.toString()).apply()
+        bump()
+    }
+
+    fun createList(pid: String, name: String): ChannelList {
+        val l = ChannelList(newId().take(8), name, emptyList())
+        saveLists(pid, lists(pid) + l)
+        return l
+    }
+
+    fun deleteList(pid: String, listId: String) = saveLists(pid, lists(pid).filter { it.id != listId })
+
+    fun toggleInList(pid: String, listId: String, chId: String) {
+        saveLists(pid, lists(pid).map { l ->
+            if (l.id != listId) l else if (chId in l.ids) l.copy(ids = l.ids - chId) else l.copy(ids = l.ids + chId)
+        })
+    }
+
+    fun moveInList(pid: String, listId: String, chId: String, delta: Int) {
+        saveLists(pid, lists(pid).map { l ->
+            if (l.id != listId) {
+                l
+            } else {
+                val ids = l.ids.toMutableList()
+                val i = ids.indexOf(chId)
+                val j = i + delta
+                if (i >= 0 && j >= 0 && j < ids.size) {
+                    ids.removeAt(i); ids.add(j, chId)
+                }
+                l.copy(ids = ids)
+            }
+        })
+    }
+
+    // ---------- Erinnerungen ----------
+    fun reminders(): List<Reminder> {
+        val arr = try {
+            JSONArray(p.getString("reminders", "[]"))
+        } catch (e: Exception) {
+            JSONArray()
+        }
+        val out = ArrayList<Reminder>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out += Reminder(o.optString("pid"), o.optString("ch"), o.optString("chName"), o.optString("title"), o.optLong("start"), o.optLong("end"))
+        }
+        return out
+    }
+
+    private fun saveReminders(list: List<Reminder>) {
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(
+                JSONObject().put("pid", it.pid).put("ch", it.channelId).put("chName", it.channelName)
+                    .put("title", it.title).put("start", it.start).put("end", it.end)
+            )
+        }
+        p.edit().putString("reminders", arr.toString()).apply()
+        bump()
+    }
+
+    fun hasReminder(pid: String, chId: String, start: Long) =
+        reminders().any { it.pid == pid && it.channelId == chId && it.start == start }
+
+    /** Schaltet eine Erinnerung um, Rückgabe: jetzt gesetzt? */
+    fun toggleReminder(r: Reminder): Boolean {
+        val list = reminders()
+        val exists = list.any { it.pid == r.pid && it.channelId == r.channelId && it.start == r.start }
+        if (exists) {
+            saveReminders(list.filterNot { it.pid == r.pid && it.channelId == r.channelId && it.start == r.start })
+        } else {
+            saveReminders(list + r)
+        }
+        return !exists
+    }
+
+    fun removeReminder(r: Reminder) =
+        saveReminders(reminders().filterNot { it.pid == r.pid && it.channelId == r.channelId && it.start == r.start })
+
+    fun pruneReminders() {
+        val now = System.currentTimeMillis()
+        val list = reminders()
+        val keep = list.filter { it.start > now - 5 * 60_000 }
+        if (keep.size != list.size) saveReminders(keep)
+    }
+
+    // ---------- Sicherung ----------
+    fun exportJson(): String {
+        val root = JSONObject()
+        root.put("app", "DERGAH TV").put("version", 1)
+        val data = JSONObject()
+        for ((k, v) in p.all) {
+            val e = JSONObject()
+            when (v) {
+                is String -> e.put("t", "s").put("v", v)
+                is Boolean -> e.put("t", "b").put("v", v)
+                is Int -> e.put("t", "i").put("v", v)
+                is Long -> e.put("t", "l").put("v", v)
+                is Float -> e.put("t", "f").put("v", v.toDouble())
+                is Set<*> -> {
+                    val a = JSONArray()
+                    v.forEach { a.put(it.toString()) }
+                    e.put("t", "set").put("v", a)
+                }
+                else -> continue
+            }
+            data.put(k, e)
+        }
+        root.put("data", data)
+        return root.toString(2)
+    }
+
+    /** Ersetzt alle Einstellungen durch die Sicherung. Wirft eine Exception bei ungültiger Datei. */
+    fun importJson(text: String) {
+        val root = JSONObject(text)
+        if (root.optString("app") != "DERGAH TV") throw IllegalArgumentException("Keine DERGAH-TV-Sicherung")
+        val data = root.getJSONObject("data")
+        val ed = p.edit().clear()
+        val keys = data.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val e = data.optJSONObject(k) ?: continue
+            when (e.optString("t")) {
+                "s" -> ed.putString(k, e.optString("v"))
+                "b" -> ed.putBoolean(k, e.optBoolean("v"))
+                "i" -> ed.putInt(k, e.optInt("v"))
+                "l" -> ed.putLong(k, e.optLong("v"))
+                "f" -> ed.putFloat(k, e.optDouble("v").toFloat())
+                "set" -> {
+                    val a = e.optJSONArray("v") ?: JSONArray()
+                    ed.putStringSet(k, (0 until a.length()).map { a.optString(it) }.toHashSet())
+                }
+            }
+        }
+        ed.commit()
+        reloadSets()
+    }
 
     // ---------- Favoriten ----------
     private fun favKey(pid: String, kind: Kind, id: String) = "$pid|$kind|$id"

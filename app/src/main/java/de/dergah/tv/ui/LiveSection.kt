@@ -3,6 +3,12 @@ package de.dergah.tv.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import de.dergah.tv.player.PreviewPlayer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Lock
@@ -49,6 +56,7 @@ import kotlinx.coroutines.delay
 
 const val CAT_ALL = "__all"
 const val CAT_FAV = "__fav"
+const val CAT_LIST = "__list_"
 
 /** Liefert die Kanäle einer (virtuellen) Kategorie, ohne gesperrte Kategorien. */
 fun channelsFor(state: AppState, catId: String): List<Channel> {
@@ -60,9 +68,27 @@ fun channelsFor(state: AppState, catId: String): List<Channel> {
             val f = state.store.favIds(state.pid, Kind.LIVE)
             repo.channels.filter { it.id in f && it.categoryId !in hidden }.sortedBy { it.num }
         }
-        else -> repo.channels.filter { it.categoryId == catId }
+        else -> {
+            if (catId.startsWith(CAT_LIST)) {
+                val l = state.store.lists(state.pid).firstOrNull { it.id == catId.removePrefix(CAT_LIST) }
+                l?.ids?.mapNotNull { repo.channelMap[it] }?.filter { it.categoryId !in hidden } ?: emptyList()
+            } else {
+                repo.channels.filter { it.categoryId == catId }
+            }
+        }
     }
 }
+
+/** Alle Live-Kategorien inkl. Alle, Favoriten und eigener Listen. */
+fun liveCategories(state: AppState): List<Category> {
+    val lists = state.store.lists(state.pid).map { Category(CAT_LIST + it.id, "☆ " + it.name, Kind.LIVE) }
+    return listOf(
+        Category(CAT_ALL, L.t("all_channels"), Kind.LIVE),
+        Category(CAT_FAV, L.t("favorites"), Kind.LIVE),
+    ) + lists + state.visibleCats(Kind.LIVE)
+}
+
+private fun isVirtual(id: String) = id == CAT_ALL || id == CAT_FAV || id.startsWith(CAT_LIST)
 
 @Composable
 fun CategoryItem(
@@ -110,12 +136,19 @@ fun LiveSection(state: AppState) {
     val catState = rememberLazyListState()
     val chState = rememberLazyListState()
 
-    val cats: List<Category> = listOf(
-        Category(CAT_ALL, L.t("all_channels"), Kind.LIVE),
-        Category(CAT_FAV, L.t("favorites"), Kind.LIVE),
-    ) + repo.liveCats
-    val channels = remember(selCat, v, state.unlockedSession.size) { channelsFor(state, selCat) }
+    val cats: List<Category> = liveCategories(state)
+    val channels = remember(selCat, v, state.unlockedSession.size, repo) { channelsFor(state, selCat) }
     val favs = store.favIds(state.pid, Kind.LIVE)
+    var addToList by remember { mutableStateOf<Channel?>(null) }
+    var moveMode by remember { mutableStateOf(false) }
+    var movingId by remember { mutableStateOf<String?>(null) }
+    var deleteAsk by remember { mutableStateOf(false) }
+    val isList = selCat.startsWith(CAT_LIST)
+    LaunchedEffect(selCat) {
+        moveMode = false
+        movingId = null
+        deleteAsk = false
+    }
 
     // Nach Rückkehr aus dem Player zum zuletzt gesehenen Kanal scrollen
     LaunchedEffect(Unit) {
@@ -136,9 +169,9 @@ fun LiveSection(state: AppState) {
             SectionTitle(L.t("categories"), Modifier.padding(start = 10.dp, bottom = 12.dp))
             LazyColumn(state = catState, verticalArrangement = Arrangement.spacedBy(4.dp), contentPadding = PaddingValues(6.dp)) {
                 items(cats, key = { it.id }) { c ->
-                    val locked = c.id != CAT_ALL && c.id != CAT_FAV && state.isLocked(c)
+                    val locked = !isVirtual(c.id) && state.isLocked(c)
                     CategoryItem(c.name, null, c.id == selCat, locked) {
-                        if (c.id == CAT_ALL || c.id == CAT_FAV) selCat = c.id
+                        if (isVirtual(c.id)) selCat = c.id
                         else state.withCategory(c) { selCat = c.id }
                     }
                 }
@@ -151,20 +184,54 @@ fun LiveSection(state: AppState) {
                 cats.firstOrNull { it.id == selCat }?.name ?: "",
                 Modifier.padding(start = 10.dp, bottom = 12.dp),
             )
+            if (isList) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(start = 6.dp, bottom = 8.dp)) {
+                    TvButton(if (moveMode) L.t("done") else L.t("reorder"), {
+                        moveMode = !moveMode
+                        movingId = null
+                    }, selected = moveMode)
+                    if (deleteAsk) {
+                        TvButton(L.t("confirm_delete"), {
+                            store.deleteList(state.pid, selCat.removePrefix(CAT_LIST))
+                            selCat = CAT_ALL
+                        }, primary = true)
+                    } else {
+                        TvButton(L.t("delete_list"), { deleteAsk = true })
+                    }
+                }
+                if (moveMode) Text(L.t("reorder_hint"), color = Pal.Gold, fontSize = 14.sp, modifier = Modifier.padding(start = 10.dp, bottom = 6.dp))
+            }
             if (channels.isEmpty()) {
-                Text(L.t("no_channels"), color = Pal.Sub, modifier = Modifier.padding(10.dp))
+                Text(if (isList) L.t("list_empty") else L.t("no_channels"), color = Pal.Sub, modifier = Modifier.padding(10.dp))
             }
             LazyColumn(state = chState, verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(6.dp)) {
                 items(channels, key = { it.id }) { ch ->
+                    val moving = movingId == ch.id
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Focusable(
-                            onClick = { state.playChannel(channels, ch) },
+                            onClick = {
+                                if (moveMode) movingId = if (moving) null else ch.id
+                                else state.playChannel(channels, ch)
+                            },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(62.dp),
+                                .height(62.dp)
+                                .onPreviewKeyEvent { e ->
+                                    if (!moving || e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                    when (e.nativeKeyEvent.keyCode) {
+                                        android.view.KeyEvent.KEYCODE_DPAD_UP -> {
+                                            store.moveInList(state.pid, selCat.removePrefix(CAT_LIST), ch.id, -1); true
+                                        }
+                                        android.view.KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                            store.moveInList(state.pid, selCat.removePrefix(CAT_LIST), ch.id, 1); true
+                                        }
+                                        else -> false
+                                    }
+                                },
                             scale = 1.02f,
                             focusRequester = autoFocus(state, "ch_${ch.id}"),
                             onFocus = { focused = ch },
+                            bg = if (moving) Pal.Gold.copy(alpha = 0.35f) else Pal.Surface,
                         ) { f ->
                             Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(
@@ -183,6 +250,15 @@ fun LiveSection(state: AppState) {
                             }
                         }
                         Spacer(Modifier.width(6.dp))
+                        Focusable(
+                            onClick = { addToList = ch },
+                            modifier = Modifier.size(62.dp),
+                            scale = 1.06f,
+                            bg = Color.Transparent,
+                            contentAlignment = Alignment.Center,
+                        ) { f ->
+                            Icon(Icons.Filled.Add, null, tint = if (f) Pal.Text else Pal.Sub, modifier = Modifier.size(24.dp))
+                        }
                         val isFav = ch.id in favs
                         Focusable(
                             onClick = { store.toggleFav(state.pid, Kind.LIVE, ch.id) },
@@ -208,6 +284,8 @@ fun LiveSection(state: AppState) {
             if (ch != null) ChannelInfoPanel(state, ch, channels)
         }
     }
+    val atl = addToList
+    if (atl != null) AddToListDialog(state, atl) { addToList = null }
 }
 
 @Composable
@@ -231,12 +309,31 @@ fun ChannelInfoPanel(state: AppState, ch: Channel, list: List<Channel>) {
             .background(Pal.Surface.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
             .padding(26.dp)
     ) {
+        if (state.store.previewEnabled) {
+            var show by remember(ch.id) { mutableStateOf(false) }
+            LaunchedEffect(ch.id) {
+                delay(800)
+                show = true
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                ChannelLogo(ch.logo, ch.name, 72.dp)
+                if (show) PreviewPlayer(repo.liveUrl(ch), Modifier.fillMaxSize())
+            }
+            Spacer(Modifier.height(14.dp))
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            ChannelLogo(ch.logo, ch.name, 96.dp)
+            ChannelLogo(ch.logo, ch.name, if (state.store.previewEnabled) 56.dp else 96.dp)
             Spacer(Modifier.width(18.dp))
             Column {
                 Text(ch.num.toString(), color = Pal.Gold, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                Text(ch.name, color = Pal.Text, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 2)
+                Text(ch.name, color = Pal.Text, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 repo.cat(Kind.LIVE, ch.categoryId)?.let { Text(it.name, color = Pal.Sub, fontSize = 14.sp, maxLines = 1) }
             }
         }
@@ -255,10 +352,10 @@ fun ChannelInfoPanel(state: AppState, ch: Channel, list: List<Channel>) {
                 Spacer(Modifier.height(8.dp))
                 ProgressBar(cur.progress(now), Modifier.fillMaxWidth())
                 if (cur.desc.isNotBlank()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(cur.desc, color = Pal.Sub, fontSize = 14.sp, maxLines = 5, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(8.dp))
+                    Text(cur.desc, color = Pal.Sub, fontSize = 14.sp, maxLines = if (state.store.previewEnabled) 2 else 5, overflow = TextOverflow.Ellipsis)
                 }
-                e.filter { it.start >= cur.end }.take(2).forEach { n ->
+                e.filter { it.start >= cur.end }.take(if (state.store.previewEnabled) 1 else 2).forEach { n ->
                     Spacer(Modifier.height(14.dp))
                     Text(L.t("next"), color = Pal.Sub, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Text(

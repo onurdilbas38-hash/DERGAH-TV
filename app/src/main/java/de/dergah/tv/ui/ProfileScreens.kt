@@ -222,9 +222,21 @@ fun LoadingScreen(state: AppState) {
         }
         error = null
         try {
-            repo.load { msg = it }
+            val useCache = !state.loadFresh && repo.hasCache()
+            val age = repo.cacheAgeMs()
+            try {
+                repo.load({ msg = it }, useCache = useCache)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Zwischenspeicher defekt → frisch laden
+                if (useCache) repo.load({ msg = it }, useCache = false) else throw e
+            }
+            state.loadFresh = false
             repo.startBackground(state.scope)
             state.replaceAll(Screen.Home)
+            state.afterLoad()
+            if (useCache && age > 6 * 3600_000L) state.refreshInBackground()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

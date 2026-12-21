@@ -14,6 +14,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import java.io.BufferedInputStream
+import java.io.File
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLEncoder
@@ -30,7 +34,7 @@ fun JSONObject.s(k: String): String {
     return if (v == null || v == JSONObject.NULL) "" else v.toString().trim()
 }
 
-class Repository(val profile: Profile, private val store: Store) {
+class Repository(val profile: Profile, private val store: Store, private val dataDir: File) {
 
     companion object {
         const val UA = "DERGAH TV/1.0 (Linux; Android TV)"
@@ -59,6 +63,11 @@ class Repository(val profile: Profile, private val store: Store) {
     var account: AccountInfo? = null; private set
     private var catMap: Map<String, Category> = emptyMap()
     private var m3uEpgUrl = ""
+
+    /** Wird erhöht, sobald der komplette EPG (XMLTV) geladen ist. */
+    var xmltvVersion by mutableIntStateOf(0)
+        private set
+    private val fullCache = HashMap<String, Pair<Long, List<EpgEntry>>>()
 
     @Volatile private var xmltv: Map<String, List<EpgEntry>> = emptyMap()
     @Volatile private var xmltvNames: Map<String, String> = emptyMap()
@@ -116,8 +125,36 @@ class Repository(val profile: Profile, private val store: Store) {
         open(url).use { it.body?.string() ?: "" }
     }
 
+    // ---------------- Zwischenspeicher ----------------
+    private fun cacheFile(name: String): File {
+        val dir = File(dataDir, "content")
+        dir.mkdirs()
+        return File(dir, "${profile.id}_$name.txt")
+    }
+
+    private var fresh = true
+
+    /** Lädt aus dem Zwischenspeicher (falls erlaubt), sonst aus dem Netz und speichert. */
+    private suspend fun fetch(name: String, url: String): String {
+        val f = cacheFile(name)
+        if (!fresh && f.exists()) {
+            return withContext(Dispatchers.IO) { f.readText() }
+        }
+        val t = getText(url)
+        withContext(Dispatchers.IO) { runCatching { f.writeText(t) } }
+        return t
+    }
+
+    fun hasCache(): Boolean = cacheFile(if (isXtream) "live_streams" else "playlist").exists()
+
+    fun cacheAgeMs(): Long {
+        val f = cacheFile(if (isXtream) "live_streams" else "playlist")
+        return if (f.exists()) System.currentTimeMillis() - f.lastModified() else Long.MAX_VALUE
+    }
+
     // ---------------- Laden ----------------
-    suspend fun load(progress: (String) -> Unit) {
+    suspend fun load(progress: (String) -> Unit, useCache: Boolean = false) {
+        fresh = !useCache
         if (isXtream) loadXtream(progress) else loadM3u(progress)
         // Doppelte IDs entfernen (manche Anbieter liefern Einträge mehrfach)
         liveCats = liveCats.distinctBy { it.id }
@@ -150,7 +187,7 @@ class Repository(val profile: Profile, private val store: Store) {
 
     private suspend fun loadXtream(progress: (String) -> Unit) {
         progress(L.t("load_login"))
-        val authTxt = getText(api(null))
+        val authTxt = fetch("auth", api(null))
         val auth = try {
             JSONObject(authTxt)
         } catch (e: Exception) {
@@ -166,24 +203,24 @@ class Repository(val profile: Profile, private val store: Store) {
         )
 
         progress(L.t("load_live"))
-        val lc = getText(api("get_live_categories"))
-        val ls = getText(api("get_live_streams"))
+        val lc = fetch("live_cats", api("get_live_categories"))
+        val ls = fetch("live_streams", api("get_live_streams"))
         withContext(Dispatchers.Default) {
             liveCats = parseCats(lc, Kind.LIVE)
             channels = parseChannels(ls)
         }
 
         progress(L.t("load_movies"))
-        val mc = getText(api("get_vod_categories"))
-        val ms = getText(api("get_vod_streams"))
+        val mc = fetch("vod_cats", api("get_vod_categories"))
+        val ms = fetch("vod_streams", api("get_vod_streams"))
         withContext(Dispatchers.Default) {
             movieCats = parseCats(mc, Kind.MOVIE)
             movies = parseMovies(ms)
         }
 
         progress(L.t("load_series"))
-        val sc = getText(api("get_series_categories"))
-        val ss = getText(api("get_series"))
+        val sc = fetch("series_cats", api("get_series_categories"))
+        val ss = fetch("series", api("get_series"))
         withContext(Dispatchers.Default) {
             seriesCats = parseCats(sc, Kind.SERIES)
             series = parseSeries(ss)
@@ -257,7 +294,7 @@ class Repository(val profile: Profile, private val store: Store) {
 
     private suspend fun loadM3u(progress: (String) -> Unit) {
         progress(L.t("load_playlist"))
-        val txt = getText(profile.m3uUrl.trim())
+        val txt = fetch("playlist", profile.m3uUrl.trim())
         if (!txt.contains("#EXTINF")) throw IOException(L.t("err_playlist"))
         val r = withContext(Dispatchers.Default) { M3uParser.parse(txt) }
         liveCats = r.liveCats
@@ -271,10 +308,16 @@ class Repository(val profile: Profile, private val store: Store) {
 
     /** Lädt im Hintergrund den XMLTV-EPG (nur M3U-Profile). */
     fun startBackground(scope: CoroutineScope) {
-        if (!isXtream && m3uEpgUrl.isNotBlank()) {
+        val url = if (isXtream) {
+            "$base/xmltv.php?username=${enc(u)}&password=${enc(pw)}"
+        } else {
+            m3uEpgUrl
+        }
+        if (url.isNotBlank()) {
             scope.launch {
                 try {
-                    loadXmltv(m3uEpgUrl)
+                    loadXmltv(url)
+                    xmltvVersion++
                 } catch (e: Exception) {
                     // EPG ist optional
                 }
@@ -403,9 +446,7 @@ class Repository(val profile: Profile, private val store: Store) {
     suspend fun shortEpg(ch: Channel): List<EpgEntry> {
         val now = System.currentTimeMillis()
         if (!isXtream) {
-            val list = xmltv[ch.epgId.lowercase()]
-                ?: xmltvNames[ch.name.lowercase()]?.let { xmltv[it] }
-                ?: return emptyList()
+            val list = xmltvFor(ch) ?: return emptyList()
             return list.filter { it.end > now }.take(4)
         }
         synchronized(epgCache) {
@@ -414,6 +455,25 @@ class Repository(val profile: Profile, private val store: Store) {
         }
         val list = parseListings(getText(api("get_short_epg", "&stream_id=${ch.id}&limit=4"))).filter { it.end > now }
         synchronized(epgCache) { epgCache[ch.id] = now to list }
+        return list
+    }
+
+    private fun xmltvFor(ch: Channel): List<EpgEntry>? =
+        (if (ch.epgId.isNotBlank()) xmltv[ch.epgId.lowercase()] else null)
+            ?: xmltvNames[ch.name.lowercase()]?.let { xmltv[it] }
+
+    /** Vollständiges Programm (für den TV-Guide). */
+    suspend fun fullEpg(ch: Channel): List<EpgEntry> {
+        val x = xmltvFor(ch)
+        if (!x.isNullOrEmpty()) return x
+        if (!isXtream) return emptyList()
+        val now = System.currentTimeMillis()
+        synchronized(fullCache) {
+            val c = fullCache[ch.id]
+            if (c != null && now - c.first < 10 * 60_000) return c.second
+        }
+        val list = parseListings(getText(api("get_simple_data_table", "&stream_id=${ch.id}")))
+        synchronized(fullCache) { fullCache[ch.id] = now to list }
         return list
     }
 

@@ -1,5 +1,10 @@
 package de.dergah.tv.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -74,8 +79,8 @@ fun VodSection(state: AppState, kind: Kind) {
     val cats: List<Category> = listOf(
         Category(CAT_ALL, if (kind == Kind.MOVIE) L.t("all_movies") else L.t("all_series"), kind),
         Category(CAT_FAV, L.t("favorites"), kind),
-    ) + repo.cats(kind)
-    val list = remember(kind, selCat, v, state.unlockedSession.size) { vodItems(state, kind, selCat) }
+    ) + state.visibleCats(kind)
+    val list = remember(kind, selCat, v, state.unlockedSession.size, repo) { vodItems(state, kind, selCat) }
     val prefix = if (kind == Kind.MOVIE) "vm_" else "vs_"
 
     LaunchedEffect(Unit) {
@@ -185,6 +190,10 @@ fun SearchSection(state: AppState) {
     var query by rememberSaveable { mutableStateOf("") }
     var result by remember { mutableStateOf<SearchResult?>(null) }
     val fieldFr = remember { FocusRequester() }
+    val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val text = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (!text.isNullOrBlank()) query = text
+    }
 
     LaunchedEffect(query) {
         val q = query.trim()
@@ -212,7 +221,21 @@ fun SearchSection(state: AppState) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Search, null, tint = Pal.Gold)
                 Spacer(Modifier.width(12.dp))
-                TvTextField(query, { query = it }, L.t("search_hint"), Modifier.fillMaxWidth(0.7f), focusRequester = fieldFr)
+                TvTextField(query, { query = it }, L.t("search_hint"), Modifier.fillMaxWidth(0.6f), focusRequester = fieldFr)
+                Spacer(Modifier.width(14.dp))
+                TvButton(L.t("voice_search"), {
+                    try {
+                        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (L.lang == "tr") "tr-TR" else "de-DE")
+                            .putExtra(RecognizerIntent.EXTRA_PROMPT, L.t("search_hint"))
+                        voice.launch(i)
+                    } catch (e: ActivityNotFoundException) {
+                        state.showToast(L.t("no_voice"))
+                    } catch (e: Exception) {
+                        state.showToast(L.t("no_voice"))
+                    }
+                }, icon = DIcons.Mic)
             }
         }
         val r = result

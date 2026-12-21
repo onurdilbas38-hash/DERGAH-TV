@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
@@ -47,7 +48,7 @@ import de.dergah.tv.data.Kind
 import de.dergah.tv.i18n.L
 import kotlinx.coroutines.delay
 
-enum class Section { START, LIVE, MOVIES, SERIES, FAVORITES, SEARCH, SETTINGS }
+enum class Section { START, LIVE, GUIDE, MOVIES, SERIES, FAVORITES, SEARCH, SETTINGS }
 
 @Composable
 fun HomeScreen(state: AppState) {
@@ -81,6 +82,7 @@ fun HomeScreen(state: AppState) {
             when (section) {
                 Section.START -> StartSection(state)
                 Section.LIVE -> LiveSection(state)
+                Section.GUIDE -> GuideSection(state)
                 Section.MOVIES -> VodSection(state, Kind.MOVIE)
                 Section.SERIES -> VodSection(state, Kind.SERIES)
                 Section.FAVORITES -> FavoritesSection(state)
@@ -96,6 +98,7 @@ private fun NavRail(current: Section, selectedFr: FocusRequester, onSelect: (Sec
     val items: List<Triple<Section, ImageVector, String>> = listOf(
         Triple(Section.START, Icons.Filled.Home, L.t("nav_home")),
         Triple(Section.LIVE, DIcons.Tv, L.t("nav_live")),
+        Triple(Section.GUIDE, Icons.Filled.DateRange, L.t("nav_guide")),
         Triple(Section.MOVIES, DIcons.Movie, L.t("nav_movies")),
         Triple(Section.SERIES, DIcons.Series, L.t("nav_series")),
         Triple(Section.FAVORITES, Icons.Filled.Favorite, L.t("nav_favorites")),
@@ -156,10 +159,10 @@ fun StartSection(state: AppState) {
     val recents = store.recentChannels(state.pid).mapNotNull { repo.channelMap[it] }.filter { it.categoryId !in hiddenLive }
     val favChannels = store.favIds(state.pid, Kind.LIVE).mapNotNull { repo.channelMap[it] }.sortedBy { it.num }
         .filter { it.categoryId !in hiddenLive }
-    val newMovies = remember(repo, hiddenMovie) {
+    val newMovies = remember(repo, hiddenMovie, v) {
         repo.movies.filter { it.categoryId !in hiddenMovie }.sortedByDescending { it.added }.take(24)
     }
-    val newSeries = remember(repo, hiddenSeries) {
+    val newSeries = remember(repo, hiddenSeries, v) {
         repo.series.filter { it.categoryId !in hiddenSeries }.sortedByDescending { it.updated }.take(24)
     }
 
@@ -173,8 +176,13 @@ fun StartSection(state: AppState) {
                     Text(L.t("welcome"), color = Pal.Sub, fontSize = 18.sp)
                     Text(repo.profile.name, color = Pal.Text, fontSize = 34.sp, fontWeight = FontWeight.Bold)
                     val acc = repo.account
-                    if (acc?.expiry != null) {
-                        Text(L.t("valid_until") + " " + fmtDateShort(acc.expiry), color = Pal.Sub, fontSize = 14.sp)
+                    val exp = acc?.expiry
+                    if (exp != null) {
+                        val soon = exp - now < 7 * 86_400_000L
+                        Text(
+                            L.t("valid_until") + " " + fmtDateShort(exp) + if (soon) "  ⚠ " + L.t("expires_soon") else "",
+                            color = if (soon) Pal.Red else Pal.Sub, fontSize = 14.sp,
+                        )
                     }
                 }
                 Column(horizontalAlignment = Alignment.End) {

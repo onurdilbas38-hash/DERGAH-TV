@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -65,16 +67,25 @@ import de.dergah.tv.ui.DIcons
 import de.dergah.tv.ui.Pal
 import de.dergah.tv.ui.ProgressBar
 import de.dergah.tv.ui.TvButton
+import de.dergah.tv.ui.SleepTimerDialog
 import de.dergah.tv.ui.fmtDur
 import de.dergah.tv.ui.fmtTime
 import de.dergah.tv.ui.rememberNow
 import kotlinx.coroutines.delay
 
 @Composable
-fun VodPlayerScreen(state: AppState, item: PlayItem) {
+fun VodPlayerScreen(state: AppState, startItem: PlayItem) {
     val ctx = LocalContext.current
     val store = state.store
+    @Suppress("UNUSED_VARIABLE") val v = store.version
     val player = remember { PlayerFactory.create(ctx, live = false) }
+    var item by remember { mutableStateOf(startItem) }
+    var nextItem by remember { mutableStateOf<PlayItem?>(null) }
+    var nextCancelled by remember { mutableStateOf(false) }
+    var nextCountdown by remember { mutableIntStateOf(-1) }
+    var introSkipped by remember { mutableStateOf(false) }
+    var sleepPicker by remember { mutableStateOf(false) }
+    val nextFr = remember { FocusRequester() }
 
     var pos by remember { mutableLongStateOf(item.startPos) }
     var dur by remember { mutableLongStateOf(0L) }
@@ -120,6 +131,21 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
         showControls()
     }
 
+    fun playNext() {
+        val n = nextItem ?: return
+        save()
+        if (item.id.isNotBlank()) store.removeResume(state.pid, item.kind, item.id)
+        item = n
+        nextItem = null
+        nextCountdown = -1
+        nextCancelled = false
+        introSkipped = false
+        hlsTried = false
+        error = null
+        PlayerFactory.play(player, n.url, startMs = n.startPos)
+        showControls()
+    }
+
     fun seekBy(deltaMs: Long) {
         val base = seekTarget ?: player.currentPosition
         val max = if (player.duration > 0) player.duration - 1000 else Long.MAX_VALUE
@@ -138,7 +164,7 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
                 if (playbackState == Player.STATE_READY) error = null
                 if (playbackState == Player.STATE_ENDED) {
                     if (item.kind != "catchup" && item.id.isNotBlank()) store.removeResume(state.pid, item.kind, item.id)
-                    state.pop()
+                    if (nextItem != null && !nextCancelled) playNext() else state.pop()
                 }
             }
 
@@ -153,7 +179,7 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
             }
         }
         player.addListener(l)
-        PlayerFactory.play(player, item.url, startMs = item.startPos)
+        PlayerFactory.play(player, startItem.url, startMs = startItem.startPos)
         onDispose {
             save()
             player.removeListener(l)
@@ -178,9 +204,28 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
         while (true) {
             pos = player.currentPosition
             dur = player.duration.coerceAtLeast(0L)
+            if (nextItem != null && !nextCancelled && nextCountdown < 0 && dur > 60_000 && dur - pos in 1..15_000) {
+                nextCountdown = 10
+            }
             delay(500)
             tick++
             if (tick % 30 == 0) save()
+        }
+    }
+
+    // Nächste Folge ermitteln
+    LaunchedEffect(item.id) {
+        nextItem = null
+        if (item.kind == "episode") nextItem = findNextEpisode(state, item)
+    }
+
+    LaunchedEffect(nextCountdown) {
+        if (nextCountdown > 0) {
+            if (nextCountdown == 10) runCatching { nextFr.requestFocus() }
+            delay(1000)
+            nextCountdown--
+        } else if (nextCountdown == 0) {
+            playNext()
         }
     }
 
@@ -201,14 +246,20 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
         }
     }
 
-    LaunchedEffect(trackType) {
-        if (trackType == null) {
+    LaunchedEffect(trackType, sleepPicker) {
+        if (trackType == null && !sleepPicker) {
             delay(40)
             runCatching { rootFr.requestFocus() }
         }
     }
 
-    BackHandler(enabled = !rootFocused && trackType == null) {
+    val skipVisible = item.kind == "episode" && !introSkipped && pos in 5_000L..240_000L
+
+    BackHandler(enabled = !rootFocused && trackType == null && !sleepPicker) {
+        if (nextCountdown > 0) {
+            nextCountdown = -1
+            nextCancelled = true
+        }
         runCatching { rootFr.requestFocus() }
     }
 
@@ -217,7 +268,7 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
             .fillMaxSize()
             .background(Color.Black)
             .onPreviewKeyEvent { e ->
-                if (e.type != KeyEventType.KeyDown || trackType != null) return@onPreviewKeyEvent false
+                if (e.type != KeyEventType.KeyDown || trackType != null || sleepPicker) return@onPreviewKeyEvent false
                 when (e.nativeKeyEvent.keyCode) {
                     AKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                         togglePlay(); true
@@ -249,7 +300,13 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
                 }
                 when (e.nativeKeyEvent.keyCode) {
                     AKeyEvent.KEYCODE_DPAD_CENTER, AKeyEvent.KEYCODE_ENTER, AKeyEvent.KEYCODE_NUMPAD_ENTER, AKeyEvent.KEYCODE_SPACE -> {
-                        togglePlay(); true
+                        if (skipVisible) {
+                            introSkipped = true
+                            seekTarget = player.currentPosition + 85_000L
+                        } else {
+                            togglePlay()
+                        }
+                        true
                     }
                     AKeyEvent.KEYCODE_DPAD_LEFT -> {
                         seekBy(-step); true
@@ -267,7 +324,7 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
             }
             .focusable()
     ) {
-        PlayerSurface(player, Modifier.fillMaxSize())
+        PlayerSurface(player, Modifier.fillMaxSize(), aspect = store.aspect)
 
         if (buffering && error == null) {
             CircularProgressIndicator(color = Pal.Gold, modifier = Modifier.align(Alignment.Center).size(56.dp))
@@ -349,23 +406,100 @@ fun VodPlayerScreen(state: AppState, item: PlayItem) {
                         )
                     }
                     Spacer(Modifier.height(16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TvButton(
-                            if (playing) L.t("pause") else L.t("play"),
-                            { togglePlay() },
-                            icon = if (playing) DIcons.Pause else Icons.Filled.PlayArrow,
-                            focusRequester = playFr,
-                        )
-                        TvButton("-30s", { seekBy(-30_000) })
-                        TvButton("+30s", { seekBy(30_000) })
-                        TvButton(L.t("audio"), { trackType = C.TRACK_TYPE_AUDIO }, icon = DIcons.Audio)
-                        TvButton(L.t("subs_short"), { trackType = C.TRACK_TYPE_TEXT }, icon = DIcons.Subtitles)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 6.dp, horizontal = 2.dp)) {
+                        item {
+                            TvButton(
+                                if (playing) L.t("pause") else L.t("play"),
+                                { togglePlay() },
+                                icon = if (playing) DIcons.Pause else Icons.Filled.PlayArrow,
+                                focusRequester = playFr,
+                            )
+                        }
+                        item { TvButton("-30s", { seekBy(-30_000) }) }
+                        item { TvButton("+30s", { seekBy(30_000) }) }
+                        if (nextItem != null) item { TvButton(L.t("next_episode"), { playNext() }) }
+                        item { TvButton(L.t("audio"), { trackType = C.TRACK_TYPE_AUDIO }, icon = DIcons.Audio) }
+                        item { TvButton(L.t("subs_short"), { trackType = C.TRACK_TYPE_TEXT }, icon = DIcons.Subtitles) }
+                        item { TvButton(L.t(aspectLabelKey(store.aspect)), { store.aspect = (store.aspect + 1) % 3 }) }
+                        item { TvButton(L.t("sleep_timer"), { sleepPicker = true }) }
+                        item {
+                            TvButton(L.t("external_player"), {
+                                save()
+                                player.pause()
+                                state.openExternal(item.url, item.title)
+                            })
+                        }
                     }
+                }
+            }
+        }
+
+        // Intro überspringen
+        if (skipVisible && nextCountdown < 0) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 48.dp, bottom = if (controls) 190.dp else 60.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color.White)
+                    .padding(horizontal = 22.dp, vertical = 12.dp)
+            ) {
+                Text(L.t("skip_intro"), color = Color.Black, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        // Nächste Folge
+        val ni = nextItem
+        if (ni != null && nextCountdown > 0) {
+            Column(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 48.dp, bottom = 60.dp)
+                    .width(420.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Pal.Surface.copy(alpha = 0.96f))
+                    .padding(22.dp)
+            ) {
+                Text(L.f("next_in", nextCountdown), color = Pal.Gold, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(ni.subtitle, color = Pal.Sub, fontSize = 14.sp, maxLines = 1)
+                Text(ni.title, color = Pal.Text, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton(L.t("play_now"), { playNext() }, icon = Icons.Filled.PlayArrow, primary = true, focusRequester = nextFr)
+                    TvButton(L.t("cancel"), {
+                        nextCountdown = -1
+                        nextCancelled = true
+                        runCatching { rootFr.requestFocus() }
+                    })
                 }
             }
         }
 
         val tt = trackType
         if (tt != null) TrackDialog(player, tt) { trackType = null }
+        if (sleepPicker) SleepTimerDialog(state) { sleepPicker = false }
     }
+}
+
+/** Sucht die nächste Folge einer Serie. */
+suspend fun findNextEpisode(state: AppState, item: PlayItem): PlayItem? {
+    val repo = state.repo ?: return null
+    val s = repo.seriesMap[item.seriesId] ?: return null
+    val info = try {
+        repo.seriesInfo(s)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    } ?: return null
+    val all = info.episodes.values.flatten()
+    val i = all.indexOfFirst { it.id == item.id }
+    if (i < 0 || i + 1 >= all.size) return null
+    val ep = all[i + 1]
+    return PlayItem(
+        url = repo.episodeUrl(ep.id, ep.ext),
+        title = ep.title.ifBlank { "${L.t("episode")} ${ep.num}" },
+        subtitle = "${s.name} · S${ep.season} E${ep.num}",
+        kind = "episode", id = ep.id, poster = s.poster, ext = ep.ext, seriesId = s.id, startPos = 0L,
+    )
 }
