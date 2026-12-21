@@ -100,6 +100,13 @@ fun VodPlayerScreen(state: AppState, startItem: PlayItem) {
     var hlsTried by remember { mutableStateOf(false) }
     val rootFr = remember { FocusRequester() }
     val playFr = remember { FocusRequester() }
+    var focusControls by remember { mutableIntStateOf(0) }
+    LaunchedEffect(focusControls) {
+        if (focusControls > 0) {
+            delay(120)
+            runCatching { playFr.requestFocus() }
+        }
+    }
     val now = rememberNow(30_000L)
 
     fun showControls() {
@@ -316,7 +323,7 @@ fun VodPlayerScreen(state: AppState, startItem: PlayItem) {
                     }
                     AKeyEvent.KEYCODE_DPAD_UP, AKeyEvent.KEYCODE_DPAD_DOWN, AKeyEvent.KEYCODE_MENU -> {
                         showControls()
-                        runCatching { playFr.requestFocus() }
+                        focusControls++
                         true
                     }
                     else -> false
