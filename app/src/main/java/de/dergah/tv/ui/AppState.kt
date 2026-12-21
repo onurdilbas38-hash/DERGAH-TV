@@ -43,6 +43,7 @@ class AppState(val ctx: Context, val scope: CoroutineScope) {
     var pendingFocusId by mutableStateOf<String?>(null)
     var pinRequest by mutableStateOf<PinRequest?>(null)
     val unlockedSession = mutableStateListOf<String>()
+    var lastLiveChannelId: String? = null
 
     init {
         L.lang = store.lang
